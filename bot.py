@@ -3,6 +3,7 @@ import os
 import random
 import re
 import sqlite3
+import secrets
 import time
 from collections import deque
 from functools import wraps
@@ -14,7 +15,7 @@ from telegram import (
     ReplyKeyboardMarkup, ReplyKeyboardRemove, ReactionTypeEmoji,
 )
 from telegram.error import TelegramError
-from telegram.ext import Application, CommandHandler, MessageHandler, filters
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 # HTTP logging may contain the Bot API token: never enable it in production.
@@ -23,7 +24,7 @@ logging.getLogger("httpcore").setLevel(logging.CRITICAL)
 log = logging.getLogger("ibosh")
 log.setLevel(logging.INFO)
 
-NAME = "Ibosh Bots v2.0"
+NAME = "Ibosh Bots v3.0"
 DATA = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or os.environ.get("DATA_DIR", "data"))
 DB = None
 VOICE = None
@@ -38,9 +39,10 @@ MENU = ReplyKeyboardMarkup([
     ["😂 Zarafat", "🎵 Musiqi tövsiyəsi"],
     ["🧠 Viktorina", "ℹ️ Haqqında"],
     ["🎧 Musiqi", "🛡️ Əmrlər"],
+    ["🎮 Oyunlar"],
     ["👋 Çıxış"],
 ], resize_keyboard=True)
-HELP = """🔥 Ibosh Bots v2.0
+HELP = """🔥 Ibosh Bots v3.0
 
 🎧 MUSİQİ
 /search ad — şəxsi/qrupdakı audio arxivi
@@ -63,6 +65,9 @@ Mahnıları yalnız paylaşmağa icazən olduqda əlavə et.
  /filteradd söz · /filterdel söz · /filterlist
  /welcome on/off
 Hədəf üzvün mesajına cavab ver və ya rəqəmli ID yaz.
+
+🎮 OYUNLAR
+/games · /mafia · /cards · /quiz · /hangman · /truth · /rps · /dice · /top
 
 ℹ️ /admins · /id · /info · /joke · /quiz · /about
 Səsli çat üçün ayrıca köməkçi hesab və qrup icazəsi lazımdır."""
@@ -87,6 +92,7 @@ def init_db(path):
     CREATE TABLE IF NOT EXISTS warnings(chat INTEGER, uid INTEGER, n INTEGER NOT NULL, PRIMARY KEY(chat,uid));
     CREATE TABLE IF NOT EXISTS settings(chat INTEGER, name TEXT, value TEXT, PRIMARY KEY(chat,name));
     CREATE TABLE IF NOT EXISTS banned_words(chat INTEGER, word TEXT, PRIMARY KEY(chat,word));
+    CREATE TABLE IF NOT EXISTS game_scores(chat INTEGER,uid INTEGER,name TEXT,points INTEGER NOT NULL,wins INTEGER NOT NULL,PRIMARY KEY(chat,uid));
     CREATE TABLE IF NOT EXISTS tracks(id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER,
       title TEXT, file_id TEXT, unique_id TEXT, size INTEGER, duration INTEGER, UNIQUE(chat,unique_id));
     """)
@@ -194,7 +200,7 @@ async def protected(u,c,uid):
 @guarded
 async def start(u,c):
     c.user_data["quiz"] = False
-    await say(u, f"🔥 {NAME}\n\nSalam, {u.effective_user.first_name}! 👋\nMusiqi və qrup idarəetməsinə xoş gəldin.\n/help — bütün əmrlər.", reply_markup=MENU)
+    await say(u, f"🔥 {NAME}\n\nSalam, {u.effective_user.first_name}! 👋\nMusiqi, oyunlar və qrup idarəetməsinə xoş gəldin.\n/help — bütün əmrlər.", reply_markup=MENU)
 
 @guarded
 async def help_cmd(u,c):
@@ -341,6 +347,8 @@ async def welcome(u,c):
                 await say(u,f"👋 Xoş gəlmisən, {member.first_name}!")
 
 async def auto_moderate(u,c):
+    if not u.message:
+        return
     if not is_group(u) or not u.effective_user or u.effective_user.is_bot or u.effective_message.sender_chat:
         return
     chat=u.effective_chat.id
@@ -483,7 +491,8 @@ async def menu_text(u,c):
     t=u.effective_message.text.strip()
     if t=="😂 Zarafat": return await joke(u,c)
     if t=="🎵 Musiqi tövsiyəsi": return await say(u,"🎵 "+random.choice(SONGS))
-    if t=="🧠 Viktorina": return await quiz(u,c)
+    if t=="🧠 Viktorina": return await game_quiz(u,c)
+    if t=="🎮 Oyunlar": return await games_menu(u,c)
     if t=="ℹ️ Haqqında": return await about(u,c)
     if t=="🎧 Musiqi": return await music(u,c)
     if t=="🛡️ Əmrlər": return await help_cmd(u,c)
@@ -498,6 +507,686 @@ async def menu_text(u,c):
     if not is_group(u):
         await say(u,"Menyudan seçim et və ya /help yaz.",reply_markup=MENU)
 
+# =========================== IBOSH GAMES v3 =========================
+# All game state is group-scoped. Secret information is sent only by DM.
+GAMES = {}
+GAME_CODES = {}
+MINIS = {}
+HANGMAN = {}
+COLORS = ["🔴", "🔵", "🟢", "🟡"]
+SHAPES = ["●", "▲", "■", "◆", "★"]
+ROLES = {"mafia":"🕵️ Mafiya", "doctor":"🩺 Həkim", "detective":"🔍 Detektiv", "citizen":"🏘️ Sakin"}
+GAME_HELP = """🎮 IBOSH OYUN DÜNYASI
+
+🕵️ /mafia — Mafiya (4–12 oyunçu; gizli rollar)
+🃏 /cards — Rəng Dövrəsi (2–8 oyunçu; rəng və simvol kartları)
+/uno — Rəng Dövrəsinə qısa keçid
+🏆 /top — bu söhbətin xalları
+🧠 /quiz — düyməli viktorina
+📝 /hangman — söz tap
+🔤 /guess hərf — hərf və ya söz sınamaq
+🎲 /dice — zər
+✊ /rps — daş, kağız, qayçı
+🎭 /truth — doğruluq və cəsarət
+
+Qrup oyunlarında iştirak üçün əvvəl botun şəxsi söhbətində /start yaz.
+ /gameinfo — cari oyun
+ /hand — kartlarını şəxsi mesajda gör
+ /role — gizli rolunu və səs seçimini gör
+ /advance — ev sahibi/admin vaxt bitəndə mərhələni keçsin
+ /endgame — ev sahibi/admin oyunu bitirsin
+
+Rəng Dövrəsi: 5 kart, üst kartla eyni rəng və ya simvol qoy. Tam eyni kart bir dəfə əlavə növbə verir. Kart çəkəndə növbə keçir. Əlini boşalt, qalib ol."""
+QUESTIONS = [
+    ("Azərbaycanın paytaxtı hansıdır?", ["Gəncə","Bakı","Şəki","Lənkəran"], 1),
+    ("Hansı planet Günəşə ən yaxındır?", ["Mars","Venera","Merkuri","Yupiter"], 2),
+    ("8 × 7 neçədir?", ["54","56","64","48"], 1),
+    ("Gitara adətən neçə simlidir?", ["4","5","6","8"], 2),
+    ("Su normal atmosfer təzyiqində neçə °C-də donur?", ["0","4","10","100"], 0),
+    ("Dünyanın ən böyük okeanı?", ["Atlantik","Hind","Sakit","Şimal Buzlu"], 2),
+    ("HTML əsasən nə üçün istifadə edilir?", ["Veb məzmunu","Video montaj","Audio yazma","Şəbəkə kabeli"], 0),
+    ("Şahmatda başlanğıcda hər oyunçunun neçə fiquru var?", ["12","14","16","18"], 2),
+    ("Azərbaycan bayrağında neçə əsas rəng var?", ["2","3","4","5"], 1),
+    ("Bir saat neçə dəqiqədir?", ["30","45","60","100"], 2),
+    ("Hansı heyvan məməlidir?", ["Köpəkbalığı","Delfin","İlan","Qurbağa"], 1),
+    ("Alman dilində 'Danke' nə deməkdir?", ["Salam","Təşəkkür","Axşam","Bəli"], 1),
+]
+WORDS = ["kitab","kompüter","telefon","gitara","universitet","ulduz","dəniz","futbol","musiqi","şəhər","qələm","robot","təyyarə","nar","kəpənək","pəncərə"]
+TRUTHS = ["Ən sevdiyin mahnı hansıdır?", "Uşaqlıqda ən gülməli xatirən nədir?",
+          "Bir gün hər yerə gedə bilsəydin, hara gedərdin?", "Sənin ən böyük istedadın nədir?",
+          "Dostluqda ən vacib xüsusiyyət nədir?", "Ən çox sevdiyin film hansıdır?"]
+DARES = ["Bir emoji ilə bugünkü əhvalını göstər!", "Qrupdakı birinə səmimi kompliment yaz.",
+         "10 saniyə içində 3 şəhər adı yaz!", "Yalnız emojilərlə bir film təsvir et.",
+         "Sevdiyin mahnını üç sözlə təsvir et.", "Gülməli bir zərərsiz ləqəb uydur."]
+
+def game_id():
+    return secrets.token_hex(5)
+
+def gname(user):
+    return user.full_name.strip()[:60] or str(user.id)
+
+def who(g,uid):
+    return g["names"].get(uid,str(uid))
+
+def game_points(chat,uid,name,points):
+    write("""INSERT INTO game_scores(chat,uid,name,points,wins) VALUES(?,?,?,?,1)
+          ON CONFLICT(chat,uid) DO UPDATE SET name=excluded.name,
+          points=points+excluded.points,wins=wins+1""",(chat,uid,name[:60],points))
+
+def game_blocked(chat,uid):
+    return bool(read("SELECT 1 FROM blocklist WHERE chat=? AND uid=?",(chat,uid)))
+
+def button_game(g, label, action, value="0"):
+    return InlineKeyboardButton(label, callback_data=f"ig|{g['code']}|{g['step']}|{action}|{value}")
+
+def game_kb(rows):
+    return InlineKeyboardMarkup(rows) if rows else None
+
+def drop_game(g):
+    if GAMES.get(g["chat"]) is g:
+        GAMES.pop(g["chat"],None)
+    GAME_CODES.pop(g["code"],None)
+
+def prune_games():
+    now=time.monotonic()
+    for g in list(GAMES.values()):
+        if now-g["updated"]>7200:
+            drop_game(g)
+    for code,m in list(MINIS.items()):
+        if now>m["expiry"]:
+            MINIS.pop(code,None)
+
+def active_game(chat):
+    prune_games()
+    return GAMES.get(chat)
+
+def touch(g):
+    g["updated"]=time.monotonic()
+
+def next_step(g,phase,seconds=60):
+    g["step"]+=1
+    g["phase"]=phase
+    g["deadline"]=time.monotonic()+seconds
+    touch(g)
+
+async def dm(bot,uid,text,markup=None):
+    try:
+        await bot.send_message(uid,text,reply_markup=markup)
+        return True
+    except TelegramError:
+        return False
+
+async def group_msg(bot,g,text,markup=None):
+    return await bot.send_message(g["chat"],text,reply_markup=markup)
+
+async def game_host(u,c,g):
+    if u.effective_user.id==g["host"]:
+        return True
+    if u.effective_message.sender_chat:
+        return False
+    try:
+        m=await c.bot.get_chat_member(g["chat"],u.effective_user.id)
+        return m.status in ("creator","administrator")
+    except TelegramError:
+        return False
+
+def lobby_panel(g, username):
+    cap=12 if g["kind"]=="mafia" else 8
+    title="🕵️ Mafiya" if g["kind"]=="mafia" else "🃏 Rəng Dövrəsi"
+    min_players=4 if g["kind"]=="mafia" else 2
+    players="\n".join(f"{i}. {who(g,p)}" for i,p in enumerate(g["players"],1))
+    text=f"{title} — qoşulma\n\n👥 {len(g['players'])}/{cap}\n{players}\n\nMinimum {min_players} oyunçu. Ev sahibi Başlat düyməsinə basır."
+    return text,game_kb([
+        [InlineKeyboardButton("🤖 Əvvəl botu şəxsi aç",url=f"https://t.me/{username}?start=games")],
+        [button_game(g,"➕ Qoşul","join"),button_game(g,"➖ Ayrıl","leave")],
+        [button_game(g,"▶️ Başlat","begin")]])
+
+@guarded
+async def games_menu(u,c):
+    await say(u,GAME_HELP)
+
+@guarded
+async def open_game(u,c):
+    if not is_group(u):
+        return await say(u,"Oyun üçün botu Telegram qrupuna əlavə et və əmri orada yaz.")
+    chat=u.effective_chat.id
+    old=active_game(chat)
+    if old:
+        return await say(u,"Bu qrupda oyun mövcuddur. /gameinfo və ya /endgame")
+    if len(GAMES)>=100:
+        return await say(u,"Oyun serveri hazırda doludur.")
+    uid=u.effective_user.id
+    if not await dm(c.bot,uid,"🎮 Hazırsan! Qrupda oyun yaratdın. Gizli məlumatları burada alacaqsan."):
+        return await say(u,"Əvvəl @iboshsh_bot botunu şəxsi açıb /start yaz, sonra yenidən cəhd et.")
+    kind="mafia" if cmd(u)=="mafia" else "cards"
+    g={"chat":chat,"code":game_id(),"kind":kind,"host":uid,"players":[uid],"names":{uid:gname(u.effective_user)},
+       "phase":"lobby","step":0,"updated":time.monotonic(),"deadline":time.monotonic()+7200}
+    GAMES[chat]=g
+    GAME_CODES[g["code"]]=g
+    text,markup=lobby_panel(g,c.bot.username)
+    await say(u,text,reply_markup=markup)
+
+async def game_finish(bot,g,winners,reason,points=3):
+    # Remove active state first so stale callbacks cannot score a second time.
+    drop_game(g)
+    for uid in winners:
+        game_points(g["chat"],uid,who(g,uid),points)
+    await group_msg(bot,g,reason + ("\n🏆 " + ", ".join(who(g,x) for x in winners)+ f" (+{points} xal)" if winners else ""))
+
+# ----------------------------- MAFIA --------------------------------
+def mafia_roles(players):
+    n=len(players)
+    n_mafia=1 if n<=6 else (2 if n<=9 else 3)
+    bag=["mafia"]*n_mafia+["doctor","detective"]+["citizen"]*(n-n_mafia-2)
+    random.shuffle(bag)
+    return dict(zip(players,bag))
+
+def mafia_winners(g):
+    alive=g["alive"]
+    n=sum(g["roles"][x]=="mafia" for x in alive)
+    if n==0:
+        return "citizen",[x for x in g["players"] if g["roles"][x]!="mafia"]
+    if n>=len(alive)-n:
+        return "mafia",[x for x in g["players"] if g["roles"][x]=="mafia"]
+    return None,[]
+
+def mafia_reveal(g):
+    return "\n".join(f"{who(g,p)} — {ROLES[g['roles'][p]]}" for p in g["players"])
+
+def plurality(votes):
+    counts={}
+    for v in votes:
+        counts[v]=counts.get(v,0)+1
+    if not counts:
+        return None
+    best=max(counts.values())
+    winners=[k for k,v in counts.items() if v==best]
+    return winners[0] if len(winners)==1 and winners[0]!=0 else None
+
+def mafia_choices(g,uid):
+    if uid not in g["alive"]:
+        return [],None
+    role=g["roles"][uid]
+    if g["phase"]=="night":
+        if role=="mafia":
+            return [i for i in g["players"] if i in g["alive"] and g["roles"][i]!="mafia"],"Hədəf seç (gizli)."
+        if role=="doctor":
+            return [i for i in g["players"] if i in g["alive"]],"Qorumaq istədiyin şəxsi seç."
+        if role=="detective":
+            return [i for i in g["players"] if i in g["alive"] and i!=uid],"Araşdırmaq istədiyin şəxsi seç."
+        return [],None
+    if g["phase"]=="day":
+        return [i for i in g["players"] if i in g["alive"] and i!=uid]+[0],"Gündüz səsverməsi: şübhələndiyin şəxsi seç."
+    return [],None
+
+async def send_mafia_ballot(bot,g,uid,show_role=False):
+    if uid not in g["roles"]:
+        return False
+    role=g["roles"][uid]
+    intro=f"🕵️ Mafiya — rolun: {ROLES[role]}\n" if show_role else ""
+    if show_role and role=="mafia":
+        teammates=[who(g,x) for x in g["players"] if g["roles"][x]=="mafia" and x!=uid]
+        if teammates:
+            intro+="Komandan: "+", ".join(teammates)+"\n"
+    if uid not in g["alive"]:
+        return await dm(bot,uid,intro+"Bu oyunda artıq kənardasan.")
+    opts,prompt=mafia_choices(g,uid)
+    if uid in g["votes"]:
+        return await dm(bot,uid,intro+"Səsin qeydə alınıb.")
+    if not prompt:
+        return await dm(bot,uid,intro+"Gecədir. Səhəri gözlə.")
+    rows=[[button_game(g,who(g,p) if p else "⏭ Bitərəf", "vote",p)] for p in opts]
+    return await dm(bot,uid,intro+prompt,game_kb(rows))
+
+async def check_mafia_end(bot,g):
+    kind,winners=mafia_winners(g)
+    if kind:
+        reason=("🏙️ Sakinlər qalib gəldi!" if kind=="citizen" else "🕵️ Mafiya qalib gəldi!")+"\n\n🎭 Rollar:\n"+mafia_reveal(g)
+        await game_finish(bot,g,winners,reason)
+        return True
+    if g["round"]>=25:
+        await game_finish(bot,g,[],"Oyun bərabərliklə bitdi.\n"+mafia_reveal(g))
+        return True
+    return False
+
+async def mafia_phase(bot,g,phase):
+    next_step(g,phase,60 if phase=="night" else 90)
+    g["votes"]={}
+    if phase=="night":
+        g["round"]+=1
+        required={p for p in g["alive"] if g["roles"][p]!="citizen"}
+        text=f"🌙 Gecə {g['round']}\nRollu oyunçular şəxsi mesajda seçim etsin. (60 saniyə sonra /advance mümkündür.)"
+    else:
+        required=set(g["alive"])
+        text="☀️ Gündüz! Şübhəliləri müzakirə edin. Hər sağ oyunçu şəxsi mesajda bir dəfə səs versin. (90 saniyə sonra /advance mümkündür.)"
+    g["required"]=required
+    await group_msg(bot,g,text)
+    for uid in required:
+        await send_mafia_ballot(bot,g,uid)
+
+async def begin_mafia(bot,g):
+    g["roles"]=mafia_roles(g["players"])
+    g["alive"]=set(g["players"])
+    g["round"]=0
+    g["votes"]={}
+    # If a role cannot be delivered, abort rather than continue with an
+    # unknown role or reveal it publicly.
+    for uid in g["players"]:
+        role=g["roles"][uid]
+        txt=f"🎭 Gizli rolun: {ROLES[role]}."
+        if role=="mafia":
+            mates=[who(g,x) for x in g["players"] if g["roles"][x]=="mafia" and x!=uid]
+            if mates:
+                txt+="\nKomandan: "+", ".join(mates)
+        if not await dm(bot,uid,txt):
+            drop_game(g)
+            await group_msg(bot,g,"Bir iştirakçıya gizli rol çatmadı. Oyun ləğv edildi; hamı botu şəxsi açıb /start yazsın.")
+            return
+    await group_msg(bot,g,"🎭 Mafiya başladı! Rolları şəxsi mesajdan yoxla.")
+    await mafia_phase(bot,g,"night")
+
+async def resolve_mafia(bot,g):
+    votes=g["votes"]
+    if g["phase"]=="night":
+        kill=plurality([v for uid,v in votes.items() if g["roles"][uid]=="mafia"])
+        saved={v for uid,v in votes.items() if g["roles"][uid]=="doctor"}
+        for uid,target in votes.items():
+            if g["roles"][uid]=="detective":
+                await dm(bot,uid,f"🔍 {who(g,target)}: "+("Mafiyadır." if g["roles"][target]=="mafia" else "Mafiya deyil."))
+        if kill and kill not in saved:
+            g["alive"].discard(kill)
+            text=f"🌅 Bu gecə {who(g,kill)} oyundan çıxdı."
+        else:
+            text="🌅 Bu gecə heç kim oyundan çıxmadı."
+        await group_msg(bot,g,text)
+        if not await check_mafia_end(bot,g):
+            await mafia_phase(bot,g,"day")
+    else:
+        removed=plurality(list(votes.values()))
+        if removed:
+            g["alive"].discard(removed)
+            await group_msg(bot,g,f"⚖️ Səsvermə: {who(g,removed)} oyundan çıxdı.")
+        else:
+            await group_msg(bot,g,"⚖️ Səsvermə bərabərdir və ya bitərəfdir. Heç kim çıxmadı.")
+        if not await check_mafia_end(bot,g):
+            await mafia_phase(bot,g,"night")
+
+# -------------------------- RƏNG DÖVRƏSİ ----------------------------
+# Original shedding game: symbols, five-card hands, exact-match pulse.
+def card_label(card):
+    return COLORS[card[0]] + SHAPES[card[1]]
+
+def card_deck():
+    deck=[(c,s) for c in range(len(COLORS)) for s in range(len(SHAPES)) for _ in range(3)]
+    random.shuffle(deck)
+    return deck
+
+def matching(card,top):
+    return card[0]==top[0] or card[1]==top[1]
+
+def take_card(g):
+    if not g["deck"] and g["discard"]:
+        g["deck"]=g["discard"]
+        g["discard"]=[]
+        random.shuffle(g["deck"])
+    return g["deck"].pop() if g["deck"] else None
+
+def card_actor(g):
+    return g["players"][g["turn"]]
+
+async def hand_dm(bot,g,uid):
+    if uid not in g["hands"]:
+        return False
+    hand=g["hands"][uid]
+    rows=[]
+    if card_actor(g)==uid:
+        rows=[[button_game(g,card_label(card)+f" ({i+1})","card",i)]
+              for i,card in enumerate(hand) if matching(card,g["top"])]
+        rows.append([button_game(g,"📥 Kart çək və keç","draw")])
+    text="🃏 Kartların: "+ "  ".join(card_label(card) for card in hand) +f"\nÜst kart: {card_label(g['top'])}\n"+("Növbə sənindir." if uid==card_actor(g) else "Növbəni gözlə.")
+    return await dm(bot,uid,text,game_kb(rows))
+
+async def card_turn(bot,g,notice=""):
+    next_step(g,"cards",60)
+    uid=card_actor(g)
+    counts=" • ".join(f"{who(g,p)}: {len(g['hands'][p])}" for p in g["players"])
+    await group_msg(bot,g,(notice+"\n" if notice else "")+f"🃏 Üst kart: {card_label(g['top'])}\n▶️ Növbə: {who(g,uid)}\n{counts}\nKartlarını şəxsi bot mesajında gör.\n60 saniyədən sonra /advance mümkündür.",
+                    game_kb([[button_game(g,"📲 Kartlarımı göstər","hand")]]))
+    if not await hand_dm(bot,g,uid):
+        await group_msg(bot,g,f"{who(g,uid)}, şəxsi botu aç və /start yaz. Sonra /hand.")
+
+async def begin_cards(bot,g):
+    g["deck"]=card_deck()
+    g["hands"]={p:[g["deck"].pop() for _ in range(5)] for p in g["players"]}
+    g["top"]=g["deck"].pop()
+    g["discard"]=[]
+    g["turn"]=0
+    g["turn_count"]=0
+    g["pulse"]=False
+    for uid in g["players"]:
+        if not await dm(bot,uid,"🃏 Rəng Dövrəsi başladı! Kartların gizlidir. /hand əmri ilə qrupdan kartlarını istəyə bilərsən."):
+            drop_game(g)
+            await group_msg(bot,g,"İştirakçıya şəxsi mesaj çatmadı, oyun ləğv edildi.")
+            return
+    await card_turn(bot,g)
+
+async def card_action(bot,g,uid,action,index=0):
+    if card_actor(g)!=uid:
+        return False
+    g["turn_count"]+=1
+    hand=g["hands"][uid]
+    bonus=False
+    if action=="card":
+        if index<0 or index>=len(hand) or not matching(hand[index],g["top"]):
+            g["turn_count"]-=1
+            return False
+        card=hand.pop(index)
+        bonus=card==g["top"] and not g["pulse"]
+        g["discard"].append(g["top"])
+        g["top"]=card
+        if not hand:
+            await game_finish(bot,g,[uid],"🏅 Rəng Dövrəsi: əlində kart qalmadı!")
+            return True
+        note=f"{who(g,uid)} {card_label(card)} qoydu."
+        if bonus:
+            note+=" ✨ Tam uyğunluq! Əlavə növbə."
+    else:
+        card=take_card(g)
+        if card is not None:
+            hand.append(card)
+        note=f"{who(g,uid)} kart çəkdi və keçdi." if card is not None else f"{who(g,uid)} keçdi; kart qalmayıb."
+    if g["turn_count"]>=200:
+        best=min(len(x) for x in g["hands"].values())
+        winners=[p for p,h in g["hands"].items() if len(h)==best]
+        await game_finish(bot,g,winners if len(winners)==1 else [],"⏳ 200 gediş tamamlandı. Ən az kartı qalan qalibdir.")
+        return True
+    g["pulse"]=bonus
+    if not bonus:
+        g["turn"]=(g["turn"]+1)%len(g["players"])
+    await card_turn(bot,g,note)
+    return True
+
+# -------------------------- COMMANDS --------------------------------
+@guarded
+async def game_info(u,c):
+    g=active_game(u.effective_chat.id)
+    if not g:
+        return await say(u,"Aktiv qrup oyunu yoxdur. /mafia və ya /cards.")
+    if g["phase"]=="lobby":
+        text,markup=lobby_panel(g,c.bot.username)
+        return await say(u,text,reply_markup=markup)
+    if g["kind"]=="mafia":
+        await say(u,"🕵️ Mafiya — "+("🌙 Gecə" if g["phase"]=="night" else "☀️ Gündüz")+"\nSağ oyunçular:\n"+", ".join(who(g,p) for p in g["players"] if p in g["alive"]))
+    else:
+        await say(u,f"🃏 Üst kart: {card_label(g['top'])}\nNövbə: {who(g,card_actor(g))}",reply_markup=game_kb([[button_game(g,"📲 Kartlarım","hand")]]))
+
+@guarded
+async def game_private(u,c):
+    g=active_game(u.effective_chat.id)
+    uid=u.effective_user.id
+    if not g or g["phase"]=="lobby" or uid not in g["players"]:
+        return await say(u,"Bu əmri başladığın qrup oyununda yaz.")
+    op=cmd(u)
+    if op=="role" and g["kind"]=="mafia":
+        ok=await send_mafia_ballot(c.bot,g,uid,True)
+    elif op=="hand" and g["kind"]=="cards":
+        ok=await hand_dm(c.bot,g,uid)
+    else:
+        return await say(u,"Bu əmr həmin oyuna aid deyil.")
+    await say(u,"📨 Şəxsi mesajını yoxla." if ok else "Botu şəxsi aç və /start yaz.")
+
+@guarded
+async def game_manage(u,c):
+    g=active_game(u.effective_chat.id)
+    if not g:
+        return await say(u,"Aktiv qrup oyunu yoxdur.")
+    if not await game_host(u,c,g):
+        return await say(u,"Yalnız oyunu yaradan şəxs və ya qrup admini.")
+    if cmd(u)=="endgame":
+        drop_game(g)
+        return await say(u,"🛑 Oyun bitirildi. Xal verilmədi.")
+    if g["phase"]=="lobby":
+        return await say(u,"Əvvəl Başlat düyməsinə bas.")
+    if time.monotonic()<g["deadline"]:
+        wait=max(1,int(g["deadline"]-time.monotonic()))
+        return await say(u,f"⏳ Mərhələni keçmək üçün {wait} saniyə gözlə.")
+    if g["kind"]=="mafia":
+        await resolve_mafia(c.bot,g)
+    else:
+        await card_action(c.bot,g,card_actor(g),"draw")
+
+@guarded
+async def game_top(u,c):
+    rows=read("SELECT name,points,wins FROM game_scores WHERE chat=? ORDER BY points DESC,wins DESC,uid LIMIT 10",(u.effective_chat.id,))
+    if not rows:
+        return await say(u,"🏆 Hələ xal yoxdur. /games ilə bir oyun başlat.")
+    await say(u,"🏆 Bu söhbətin oyun reytinqi\n\n"+"\n".join(f"{i}. {r['name']} — {r['points']} xal ({r['wins']} qələbə)" for i,r in enumerate(rows,1)))
+
+# -------------------------- MINI GAMES ------------------------------
+def mini_button(m,label,value):
+    return InlineKeyboardButton(label,callback_data=f"ig|{m['code']}|0|mini|{value}")
+
+def mini_new(u,kind,seconds=120,**kw):
+    prune_games()
+    # One current quiz per chat; a fresh command invalidates older buttons.
+    if kind=="quiz":
+        for code,v in list(MINIS.items()):
+            if v["kind"]=="quiz" and v["chat"]==u.effective_chat.id:
+                MINIS.pop(code,None)
+    if len(MINIS)>=500:
+        MINIS.pop(next(iter(MINIS)),None)
+    m={"code":game_id(),"kind":kind,"chat":u.effective_chat.id,"owner":u.effective_user.id,
+       "expiry":time.monotonic()+seconds,**kw}
+    MINIS[m["code"]]=m
+    return m
+
+@guarded
+async def game_quiz(u,c):
+    question,opts,answer=random.choice(QUESTIONS)
+    m=mini_new(u,"quiz",question=question,opts=opts,answer=answer,answered=set())
+    await say(u,"🧠 Viktorina\n"+question+"\n\nİlk düzgün cavab: +1 xal.",
+              reply_markup=game_kb([[mini_button(m,x,i)] for i,x in enumerate(opts)]))
+
+@guarded
+async def mini_game(u,c):
+    op=cmd(u)
+    if op=="dice":
+        return await u.effective_message.reply_dice()
+    if op=="truth":
+        if c.args and c.args[0].lower() in ("dare","cesaret","cəsarət"):
+            return await say(u,"🎭 Cəsarət: "+random.choice(DARES))
+        if c.args and c.args[0].lower() in ("truth","dogruluq","doğruluq"):
+            return await say(u,"💬 Doğruluq: "+random.choice(TRUTHS))
+        m=mini_new(u,"truth")
+        return await say(u,"🎭 Seçimini et:",reply_markup=game_kb([[mini_button(m,"💬 Doğruluq",0),mini_button(m,"🔥 Cəsarət",1)]]))
+    m=mini_new(u,"rps")
+    await say(u,"✊ Daş, kağız, qayçı — botla oyna!",
+              reply_markup=game_kb([[mini_button(m,"✊ Daş",0),mini_button(m,"✋ Kağız",1),mini_button(m,"✌️ Qayçı",2)]]))
+
+def aznorm(s):
+    return s.replace("İ","i").replace("I","ı").casefold()
+
+def hang_view(h):
+    return " ".join(x if x in h["letters"] else "＿" for x in h["word"]) +f"\nQalan cəhd: {6-h['misses']}\nSınanan: "+", ".join(sorted(h["letters"]))
+
+@guarded
+async def hang_game(u,c):
+    chat=u.effective_chat.id
+    h=HANGMAN.get(chat)
+    if h and h["expiry"]>time.monotonic():
+        return await say(u,"📝 Söz tap\n"+hang_view(h)+"\n/guess hərf")
+    for k,v in list(HANGMAN.items()):
+        if v["expiry"]<=time.monotonic():
+            HANGMAN.pop(k,None)
+    if len(HANGMAN)>=200:
+        HANGMAN.pop(next(iter(HANGMAN)),None)
+    h={"word":random.choice(WORDS),"letters":set(),"wrong_words":set(),"misses":0,"expiry":time.monotonic()+1200}
+    HANGMAN[chat]=h
+    await say(u,"📝 Söz tap!\n"+hang_view(h)+"\n/guess a — hərf təxmin et.")
+
+@guarded
+async def hang_guess(u,c):
+    chat=u.effective_chat.id
+    h=HANGMAN.get(chat)
+    if not h or h["expiry"]<=time.monotonic():
+        HANGMAN.pop(chat,None)
+        return await say(u,"/hangman ilə yeni oyun başlat.")
+    guess=aznorm(" ".join(c.args).strip())
+    if not guess.isalpha() or len(guess)>30:
+        return await say(u,"/guess a və ya /guess söz")
+    if guess==h["word"]:
+        HANGMAN.pop(chat,None)
+        game_points(chat,u.effective_user.id,gname(u.effective_user),2)
+        return await say(u,"🎉 Düz tapdın! "+h["word"]+" (+2 xal)")
+    if len(guess)==1:
+        if guess in h["letters"]:
+            return await say(u,"Bu hərf artıq sınanıb.")
+        h["letters"].add(guess)
+        if guess not in h["word"]:
+            h["misses"]+=1
+    else:
+        if guess in h["wrong_words"]:
+            return await say(u,"Bu söz artıq sınanıb.")
+        h["wrong_words"].add(guess)
+        h["misses"]+=1
+    if all(ch in h["letters"] for ch in h["word"]):
+        HANGMAN.pop(chat,None)
+        game_points(chat,u.effective_user.id,gname(u.effective_user),2)
+        return await say(u,"🎉 Söz tamamlandı: "+h["word"]+" (+2 xal)")
+    if h["misses"]>=6:
+        HANGMAN.pop(chat,None)
+        return await say(u,"❌ Cəhdlər bitdi. Söz: "+h["word"])
+    await say(u,hang_view(h))
+
+async def mini_callback(q,c,m,value):
+    uid=q.from_user.id
+    if not q.message or q.message.chat.id!=m["chat"] or time.monotonic()>m["expiry"]:
+        return await q.answer("Bu düymənin vaxtı bitib.",show_alert=True)
+    if game_blocked(m["chat"],uid):
+        return await q.answer("Bu oyuna girişin məhdudlaşdırılıb.",show_alert=True)
+    if m["kind"]=="quiz":
+        if value not in range(len(m["opts"])):
+            return await q.answer("Yanlış seçim.")
+        if uid in m["answered"]:
+            return await q.answer("Artıq cavab vermisən.",show_alert=True)
+        m["answered"].add(uid)
+        if value!=m["answer"]:
+            return await q.answer("Yanlış cavab.",show_alert=True)
+        MINIS.pop(m["code"],None)
+        game_points(m["chat"],uid,gname(q.from_user),1)
+        await q.answer("Düz tapdın!")
+        return await q.edit_message_text(f"🧠 {m['question']}\n✅ {m['opts'][value]}\n🏆 {gname(q.from_user)} (+1 xal)")
+    if uid!=m["owner"]:
+        return await q.answer("Bu seçim yalnız oyunu açan şəxs üçündür.",show_alert=True)
+    if m["kind"]=="truth" and value in (0,1):
+        MINIS.pop(m["code"],None)
+        await q.answer()
+        return await q.edit_message_text(("💬 Doğruluq: "+random.choice(TRUTHS)) if value==0 else ("🔥 Cəsarət: "+random.choice(DARES)))
+    if m["kind"]=="rps" and value in (0,1,2):
+        MINIS.pop(m["code"],None)
+        rival=random.randrange(3)
+        labels=["✊ Daş","✋ Kağız","✌️ Qayçı"]
+        win=(value-rival)%3==1
+        result="🏆 Qazandın! (+1 xal)" if win else ("🤝 Bərabərlik!" if value==rival else "🤖 Bot qazandı!")
+        if win:
+            game_points(m["chat"],uid,gname(q.from_user),1)
+        await q.answer()
+        return await q.edit_message_text(f"Sən: {labels[value]}\nBot: {labels[rival]}\n\n{result}")
+    await q.answer("Yanlış seçim.")
+
+# ----------------------- INLINE BUTTON ROUTER ----------------------
+async def game_callback(u,c):
+    q=u.callback_query
+    if not q or not q.from_user or q.from_user.is_bot or not q.data or not q.message:
+        return
+    try:
+        _,code,phase,action,raw=q.data.split("|")
+        phase,value=int(phase),int(raw)
+    except (ValueError,TypeError):
+        return await q.answer("Yanlış düymə.")
+    prune_games()
+    if action=="mini":
+        m=MINIS.get(code)
+        if not m:
+            return await q.answer("Bu oyun bitib.",show_alert=True)
+        return await mini_callback(q,c,m,value)
+    g=GAME_CODES.get(code)
+    uid=q.from_user.id
+    if not g or g["step"]!=phase:
+        return await q.answer("Bu mərhələ bitib.",show_alert=True)
+    if game_blocked(g["chat"],uid):
+        return await q.answer("Bu oyuna girişin məhdudlaşdırılıb.",show_alert=True)
+    msgchat=q.message.chat.id
+    if action in ("join","leave","begin") and msgchat==g["chat"] and g["phase"]=="lobby":
+        if action=="join":
+            if uid in g["players"]:
+                return await q.answer("Artıq oyundasan.")
+            if len(g["players"]) >= (12 if g["kind"]=="mafia" else 8):
+                return await q.answer("Oyun doludur.",show_alert=True)
+            if not await dm(c.bot,uid,"🎮 Oyuna qoşuldun! Gizli məlumat burada göndəriləcək."):
+                return await q.answer("Əvvəl @iboshsh_bot botunda /start yaz, sonra qoşul.",show_alert=True)
+            g["players"].append(uid)
+            g["names"][uid]=gname(q.from_user)
+        elif action=="leave":
+            if uid==g["host"]:
+                return await q.answer("Ev sahibi /endgame ilə oyunu bağlaya bilər.",show_alert=True)
+            if uid not in g["players"]:
+                return await q.answer("Oyunda deyilsən.")
+            g["players"].remove(uid)
+            g["names"].pop(uid,None)
+        elif action=="begin":
+            if uid!=g["host"]:
+                return await q.answer("Yalnız ev sahibi başlada bilər.",show_alert=True)
+            minimum=4 if g["kind"]=="mafia" else 2
+            if len(g["players"])<minimum:
+                return await q.answer(f"Minimum {minimum} oyunçu lazımdır.",show_alert=True)
+            await q.answer("Oyun başlayır!")
+            try: await q.edit_message_text("🎮 Oyun başladı!")
+            except TelegramError: pass
+            if g["kind"]=="mafia": await begin_mafia(c.bot,g)
+            else: await begin_cards(c.bot,g)
+            return
+        touch(g)
+        await q.answer("Hazırdır!")
+        text,markup=lobby_panel(g,c.bot.username)
+        try: await q.edit_message_text(text,reply_markup=markup)
+        except TelegramError: pass
+        return
+    if action=="hand" and g["kind"]=="cards" and uid in g.get("hands",{}):
+        await q.answer("Şəxsi mesajını yoxla.")
+        await hand_dm(c.bot,g,uid)
+        return
+    # Secret actions are accepted only in the intended player's private chat.
+    if msgchat!=uid or uid not in g["players"]:
+        return await q.answer("Bu seçim şəxsi mesaj üçündür.",show_alert=True)
+    if action=="vote" and g["kind"]=="mafia" and g["phase"] in ("night","day"):
+        choices,_=mafia_choices(g,uid)
+        if uid not in g["required"] or uid in g["votes"] or value not in choices:
+            return await q.answer("Artıq səs vermisən və ya seçim etibarsızdır.",show_alert=True)
+        g["votes"][uid]=value
+        touch(g)
+        await q.answer("Səsin qeydə alındı.")
+        try: await q.edit_message_text("✅ Gizli seçimin qeydə alındı.")
+        except TelegramError: pass
+        if g["required"].issubset(g["votes"]):
+            await resolve_mafia(c.bot,g)
+        return
+    if action in ("card","draw") and g["kind"]=="cards" and g["phase"]=="cards":
+        if uid!=card_actor(g):
+            return await q.answer("Növbə səninki deyil.",show_alert=True)
+        hand=g["hands"][uid]
+        if action=="card" and (value<0 or value>=len(hand) or not matching(hand[value],g["top"])):
+            return await q.answer("Bu kart uyğun deyil.",show_alert=True)
+        await q.answer("Qəbul edildi.")
+        try: await q.edit_message_text("✅ Gedişin qeydə alındı.")
+        except TelegramError: pass
+        await card_action(c.bot,g,uid,action,value)
+        return
+    await q.answer("Bu seçim etibarsızdır.",show_alert=True)
+
+# ========================= END IBOSH GAMES ==========================
+
+
 async def post_init(app):
     global VOICE
     init_db(DATA/"ibosh.sqlite3")
@@ -508,7 +1197,12 @@ async def post_init(app):
         ("skip","Növbəti mahnı"),("stop","Səsləndirməni bitir"),("id","ID məlumatı"),
         ("ban","Üzvü ban et"),("unban","Banı ləğv et"),("mute","Yazmağı məhdudlaşdır"),
         ("unmute","Mute ləğv et"),("block","Botdan blok et"),("unblock","Bloku ləğv et"),
-        ("react","Mesaja reaksiya"),("warn","Xəbərdarlıq"),("admins","Qrup adminləri")
+        ("react","Mesaja reaksiya"),("warn","Xəbərdarlıq"),("admins","Qrup adminləri"),
+        ("games","Oyun menyusu"),("mafia","Mafiya oyunu"),("cards","Rəng Dövrəsi kart oyunu"),
+        ("quiz","Viktorina"),("truth","Doğruluq və cəsarət"),("hangman","Söz tap"),
+        ("guess","Hərf və ya söz təxmin et"),("dice","Zər at"),("rps","Daş kağız qayçı"),
+        ("top","Oyun reytinqi"),("gameinfo","Cari oyun"),("hand","Kartların"),
+        ("role","Gizli rol"),("advance","Mərhələni keç"),("endgame","Oyunu bağla")
     ]])
     keys=("API_ID","API_HASH","ASSISTANT_SESSION","VOICE_CHAT_IDS")
     if all(os.environ.get(k) for k in keys):
@@ -525,7 +1219,7 @@ async def post_init(app):
                 await candidate.close()
     else:
         log.info("Voice module disabled until configured.")
-    log.info("Ibosh Bots v2.0 active")
+    log.info("Ibosh Bots v3.0 active")
 
 async def post_shutdown(app):
     if VOICE:
@@ -543,22 +1237,24 @@ def main():
         raise SystemExit("BOT_TOKEN is required in Railway Variables.")
     app=Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
     groups={
-        start:["start"],help_cmd:["help"],music:["music"],joke:["joke"],quiz:["quiz"],about:["about"],
+        start:["start"],help_cmd:["help"],music:["music"],joke:["joke"],game_quiz:["quiz"],about:["about"],
         moderate:["ban","unban","kick","mute","unmute","block","unblock","warn","unwarn","warnings"],
         message_admin:["pin","unpin","del","react"],info:["id","info","admins"],
         settings:["antispam","welcome","filteradd","filterdel","filterlist"],
         add_song:["addsong"],remove_song:["removesong"],search:["search"],song:["song"],
         voice_command:["play","pause","resume","skip","stop","queue"],
+        games_menu:["games"],open_game:["mafia","cards","uno"],game_info:["gameinfo"],
+        game_private:["hand","role"],game_manage:["advance","endgame"],game_top:["top"],
+        mini_game:["dice","rps","truth"],hang_game:["hangman"],hang_guess:["guess"],
     }
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND,auto_moderate),group=-1)
     for handler,commands in groups.items():
         app.add_handler(CommandHandler(commands,handler))
+    app.add_handler(CallbackQueryHandler(game_callback,pattern=r"^ig\|"))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS,welcome))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,menu_text))
     app.add_error_handler(error_handler)
-    app.run_polling(allowed_updates=["message"])
+    app.run_polling(allowed_updates=["message","callback_query"])
 
 if __name__=="__main__":
     main()
-
-
